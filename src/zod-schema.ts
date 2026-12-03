@@ -113,15 +113,17 @@ function convertSchema(schema: unknown, seen: WeakMap<object, ZodTypeAny>): ZodT
       const objectSchema = z.object(shape);
       seen.set(schema, objectSchema);
 
+      let result: ZodTypeAny;
       if (s.additionalProperties === false) {
-        return objectSchema.strict();
+        result = objectSchema.strict();
+      } else if (isObject(s.additionalProperties)) {
+        result = objectSchema.catchall(convertSchema(s.additionalProperties, seen));
+      } else {
+        result = objectSchema.passthrough();
       }
 
-      if (isObject(s.additionalProperties)) {
-        return objectSchema.catchall(convertSchema(s.additionalProperties, seen));
-      }
-
-      return objectSchema.passthrough();
+      const protoSchema = Object.prototype.hasOwnProperty.call(shape, "__proto__") ? shape["__proto__"] : undefined;
+      return protoSchema ? guardProtoProperty(protoSchema).pipe(result) : result;
     }
     default:
       if (isObject(s.properties)) {
@@ -143,4 +145,25 @@ function unionOrSingle(items: ZodTypeAny[]): ZodTypeAny {
     return items[0];
   }
   return z.union(items as [ZodTypeAny, ZodTypeAny, ...ZodTypeAny[]]);
+}
+
+// zod skips a declared "__proto__" shape key when parsing objects (it cannot
+// be written to the output without hitting the prototype setter), so its
+// value would go unvalidated. Check the raw input's own "__proto__" property
+// against its schema before the object schema runs.
+function guardProtoProperty(protoSchema: ZodTypeAny): ZodTypeAny {
+  return z.unknown().superRefine((input, ctx) => {
+    if (!isObject(input) || !Object.prototype.hasOwnProperty.call(input, "__proto__")) {
+      if (isObject(input) && !protoSchema.safeParse(undefined).success) {
+        ctx.addIssue({ code: "custom", path: ["__proto__"], message: "Required" });
+      }
+      return;
+    }
+    const parsed = protoSchema.safeParse((input as Record<string, unknown>)["__proto__"]);
+    if (!parsed.success) {
+      for (const issue of parsed.error.issues) {
+        ctx.addIssue({ code: "custom", path: ["__proto__", ...issue.path], message: issue.message });
+      }
+    }
+  });
 }
